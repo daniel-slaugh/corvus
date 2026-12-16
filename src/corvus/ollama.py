@@ -1,0 +1,19 @@
+import httpx
+
+BASE_URL = "http://localhost:11434/api"
+
+
+def list_models() -> list[str]:
+    response = httpx.get(f"{BASE_URL}/tags")
+    response.raise_for_status()
+    return [model["name"] for model in response.json()["models"]]
+
+
+def ask(prompt: str, model: str) -> str:
+    response = httpx.post(
+        f"{BASE_URL}/generate",
+        json={"model": model, "prompt": prompt, "think": False, "stream": False},
+        timeout=120,
+    )
+    response.raise_for_status()
+    return response.json()["response"]
