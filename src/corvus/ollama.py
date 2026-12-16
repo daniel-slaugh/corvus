@@ -9,8 +9,9 @@ def list_models() -> list[str]:
     return [model["name"] for model in response.json()["models"]]
 
 
-def ask(prompt: str, model: str) -> str:
-    return chat([{"role": "user", "content": prompt}], model)
+def ask(prompt: str, model: str, context: list[dict[str, str]] | None = None) -> str:
+    messages = (context or []) + [{"role": "user", "content": prompt}]
+    return chat(messages, model)
 
 
 def chat(messages: list[dict[str, str]], model: str) -> str:
