@@ -1,0 +1,17 @@
+[project]
+name = "corvus"
+version = "0.1.0"
+description = "Local-first AI orchestration with user-controlled context"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+corvus = "corvus.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
