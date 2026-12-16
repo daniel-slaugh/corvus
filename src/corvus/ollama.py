@@ -10,10 +10,14 @@ def list_models() -> list[str]:
 
 
 def ask(prompt: str, model: str) -> str:
+    return chat([{"role": "user", "content": prompt}], model)
+
+
+def chat(messages: list[dict[str, str]], model: str) -> str:
     response = httpx.post(
-        f"{BASE_URL}/generate",
-        json={"model": model, "prompt": prompt, "think": False, "stream": False},
+        f"{BASE_URL}/chat",
+        json={"model": model, "messages": messages, "think": False, "stream": False},
         timeout=120,
     )
     response.raise_for_status()
-    return response.json()["response"]
+    return response.json()["message"]["content"]
