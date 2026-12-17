@@ -7,7 +7,22 @@ import httpx
 from . import ollama
 
 
-def chat(model: str, system: list[dict[str, str]]) -> None:
+def read_markdown(filename: str) -> str:
+    try:
+        return Path(filename).read_text(encoding="utf-8")
+    except OSError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    except UnicodeDecodeError as error:
+        raise argparse.ArgumentTypeError(f"{filename}: invalid UTF-8") from error
+
+
+def read_reference(filename: str) -> str:
+    return f"Reference material from {Path(filename).name}:\n\n{read_markdown(filename)}"
+
+
+def chat(
+    model: str, system: list[dict[str, str]], context: list[dict[str, str]]
+) -> None:
     history: list[dict[str, str]] = []
     while True:
         try:
@@ -23,7 +38,7 @@ def chat(model: str, system: list[dict[str, str]]) -> None:
         if prompt == "/clear":
             history.clear()
             continue
-        messages = system + history
+        messages = system + context + history
         if prompt == "/context":
             print(json.dumps(messages, indent=2, ensure_ascii=False))
             continue
@@ -47,26 +62,31 @@ def main() -> None:
             "--model", default="qwen3:8b", help="Model to use (default: %(default)s)"
         )
         command.add_argument(
-            "--system", type=Path, metavar="FILE", help="Markdown file with system instructions"
+            "--system", type=read_markdown, metavar="FILE",
+            help="Markdown file with system instructions",
+        )
+        command.add_argument(
+            "--context", type=read_reference, action="append", default=[], metavar="FILE",
+            help="Markdown reference file (repeat for multiple files)",
         )
 
     args = parser.parse_args()
     system = []
-    if args.command in ("ask", "chat") and args.system:
-        try:
-            instructions = args.system.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as error:
-            parser.error(f"--system: {error}")
-        system.append({"role": "system", "content": instructions})
+    context = []
+    if args.command in ("ask", "chat"):
+        if args.system is not None:
+            system.append({"role": "system", "content": args.system})
+        for reference in args.context:
+            context.append({"role": "user", "content": reference})
 
     try:
         if args.command == "models":
             for name in ollama.list_models():
                 print(name)
         elif args.command == "ask":
-            print(ollama.ask(args.prompt, args.model, system))
+            print(ollama.ask(args.prompt, args.model, system + context))
         elif args.command == "chat":
-            chat(args.model, system)
+            chat(args.model, system, context)
         else:
             parser.print_help()
     except httpx.HTTPError as error:
