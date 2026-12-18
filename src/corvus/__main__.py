@@ -1,5 +1,6 @@
 import argparse
 import json
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,28 @@ def read_markdown(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
         raise ValueError(f"{path}: invalid UTF-8") from error
+
+
+def render_response(
+    prompt: str, model: str, messages: list[dict[str, str]], *, interactive: bool = False
+) -> str:
+    fragments = []
+    try:
+        with closing(ollama.ask(prompt, model, messages)) as stream:
+            for fragment in stream:
+                fragments.append(fragment)
+                print(fragment, end="", flush=True)
+    except KeyboardInterrupt:
+        if not interactive:
+            raise
+        marker = "[Response interrupted by user]"
+        if fragments:
+            marker = "\n" + marker
+        fragments.append(marker)
+        print(marker, end="")
+    finally:
+        print()
+    return "".join(fragments)
 
 
 def chat(
@@ -37,10 +60,9 @@ def chat(
             print(json.dumps(messages, indent=2, ensure_ascii=False))
             continue
 
-        reply = ollama.ask(prompt, model, messages)
+        reply = render_response(prompt, model, messages, interactive=True)
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": reply})
-        print(reply)
 
 
 def main() -> None:
@@ -89,11 +111,13 @@ def main() -> None:
             parser.error(str(error))
 
         if args.command == "ask":
-            print(ollama.ask(args.prompt, model, system + context))
+            render_response(args.prompt, model, system + context)
         else:
             chat(model, system, context)
     except httpx.HTTPError as error:
         parser.exit(1, f"corvus: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130)
 
 
 if __name__ == "__main__":

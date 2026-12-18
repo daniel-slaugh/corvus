@@ -40,7 +40,9 @@ class ConfigTests(unittest.TestCase):
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.dict("os.environ", HOME=str(home)))
         self.enterContext(chdir(home))
-        self.ask = self.enterContext(patch("corvus.ollama.ask", return_value="reply"))
+        self.ask = self.enterContext(
+            patch("corvus.ollama.ask", side_effect=lambda *_: io.StringIO("reply"))
+        )
         self.config = home / ".config/corvus/config.toml"
         self.config.parent.mkdir(parents=True)
         self.config.write_text(CONFIG)
