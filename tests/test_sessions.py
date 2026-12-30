@@ -7,10 +7,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import httpx
-
 from corvus import storage
-from corvus.__main__ import main
+from corvus.__main__ import run
+from corvus.providers.base import ProviderError
+from tests.fake_provider import FakeProvider
 
 
 class SessionTests(unittest.TestCase):
@@ -20,16 +20,14 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", HOME=str(self.home)))
         self.enterContext(chdir(self.home))
         self.path = self.home / ".local/share/corvus/corvus.db"
-        self.ask = self.enterContext(
-            patch("corvus.ollama.ask", side_effect=lambda *_: io.StringIO("reply"))
-        )
+        self.provider = FakeProvider()
         self.errors = self.enterContext(redirect_stderr(io.StringIO()))
 
     def cli(self, *args, prompts=()):
         output = io.StringIO()
         with patch("sys.argv", ["corvus", *args]), redirect_stdout(output):
             with patch("builtins.input", side_effect=[*prompts, "/exit"]):
-                main()
+                run(self.provider)
         return output.getvalue()
 
     def messages(self, session_id=1):
@@ -55,7 +53,7 @@ class SessionTests(unittest.TestCase):
     def test_temporary_and_ask_do_not_open_database(self):
         self.cli("chat", "--temporary", prompts=["first", "second", "/clear", "third"])
         self.cli("ask", "once")
-        self.assertEqual(self.ask.call_count, 4)
+        self.assertEqual(len(self.provider.requests), 4)
         self.assertFalse(self.path.parent.exists())
 
     def test_restart_override_and_activity_order(self):
@@ -63,27 +61,42 @@ class SessionTests(unittest.TestCase):
         self.cli("chat", "--model", "two", prompts=["newer"])
         self.assertEqual(self.cli("sessions").splitlines()[1].split()[0], "2")
         self.cli("resume", "1", "--model", "three", prompts=["continue"])
-        self.ask.assert_called_with("continue", "three", [
+        self.assertEqual(self.provider.requests[-1], ([
             {"role": "user", "content": "Daniel's chat"},
             {"role": "assistant", "content": "reply"},
-        ])
+            {"role": "user", "content": "continue"},
+        ], "three"))
         rows = self.messages()
         self.assertEqual([r["model"] for r in rows], ["one", "one", "three", "three"])
-        self.assertTrue(all(r["provider"] == "ollama" and r["status"] == "complete"
+        self.assertTrue(all(r["provider"] == "fake" and r["status"] == "complete"
                             for r in rows))
         lines = self.cli("sessions").splitlines()
         self.assertEqual(len(lines), 3)
         self.assertTrue(lines[1].startswith("1\t"))
         self.assertTrue(lines[1].endswith("\tthree\tDaniel's chat"))
         self.cli("resume", "1", prompts=["again"])
-        self.assertEqual(self.ask.call_args.args[1], "three")
+        self.assertEqual(self.provider.requests[-1][1], "three")
+
+    def test_resume_preserves_previous_provider_metadata(self):
+        with storage.connect() as db:
+            session_id = storage.append_message(db, None, "user", "hi", "ollama", "one")
+            storage.append_message(db, session_id, "assistant", "hello", "ollama", "one")
+
+        self.cli("resume", str(session_id), prompts=["continue"])
+        self.assertEqual(self.provider.requests, [([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "continue"},
+        ], "one")])
+        self.assertEqual([row["provider"] for row in self.messages(session_id)],
+                         ["ollama", "ollama", "fake", "fake"])
 
     def test_interrupted_stream(self):
-        def stream(*args):
+        def stream():
             yield "partial"
             raise KeyboardInterrupt
 
-        self.ask.side_effect = stream
+        self.provider.stream = stream
         self.cli("chat", prompts=["question"])
         user, reply = self.messages()
         self.assertEqual(user["status"], "complete")
@@ -93,12 +106,12 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(history[-1]["content"], reply["content"])
 
     def test_prompt_committed_before_provider_failure(self):
-        def stream(*args):
+        def stream():
             self.assertEqual(self.messages()[0]["content"], "persist me")
             yield "incomplete"
-            raise httpx.HTTPError("offline")
+            raise ProviderError("offline")
 
-        self.ask.side_effect = stream
+        self.provider.stream = stream
         with self.assertRaises(SystemExit) as error:
             self.cli("chat", prompts=["persist me"])
         self.assertEqual(error.exception.code, 1)
@@ -137,7 +150,9 @@ context = ["base.md"]
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "reply"},
         ])
-        self.assertEqual(self.ask.call_args.args[2], context)
+        self.assertEqual(self.provider.requests[-1][0], context + [
+            {"role": "user", "content": "fresh"},
+        ])
         self.assertEqual([r["content"] for r in self.messages()], ["hi", "reply"])
         self.assertEqual(self.messages(2)[0]["content"], "fresh")
         restored = json.loads(self.cli("resume", "2", prompts=["/context"]))
@@ -151,10 +166,10 @@ context = ["base.md"]
             self.cli("resume", "1", prompts=["more"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("notes.md", self.errors.getvalue())
-        self.assertEqual(self.ask.call_count, 1)
+        self.assertEqual(len(self.provider.requests), 1)
         self.assertEqual(self.cli("export", "1"), (
-            "# héllo\n\n## User (ollama / one)\n\nhéllo\n\n"
-            "## Assistant (ollama / one)\n\nreply\n"
+            "# héllo\n\n## User (fake / one)\n\nhéllo\n\n"
+            "## Assistant (fake / one)\n\nreply\n"
         ))
 
     def test_invalid_ids(self):
@@ -164,4 +179,4 @@ context = ["base.md"]
                     with self.assertRaises(SystemExit) as error:
                         self.cli(command, value)
                     self.assertEqual(error.exception.code, 2)
-        self.ask.assert_not_called()
+        self.assertFalse(self.provider.requests)

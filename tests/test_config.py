@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from corvus.__main__ import main
+from corvus.__main__ import run
+from tests.fake_provider import FakeProvider
 
 
 CONFIG = """
@@ -40,9 +41,7 @@ class ConfigTests(unittest.TestCase):
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.dict("os.environ", HOME=str(home)))
         self.enterContext(chdir(home))
-        self.ask = self.enterContext(
-            patch("corvus.ollama.ask", side_effect=lambda *_: io.StringIO("reply"))
-        )
+        self.provider = FakeProvider()
         self.config = home / ".config/corvus/config.toml"
         self.config.parent.mkdir(parents=True)
         self.config.write_text(CONFIG)
@@ -55,27 +54,28 @@ class ConfigTests(unittest.TestCase):
         output = io.StringIO()
         with patch("sys.argv", ["corvus", *args]), patch("builtins.input", side_effect=prompts):
             with redirect_stdout(output):
-                main()
+                run(self.provider)
         return output.getvalue()
 
     def test_defaults_and_ordered_context(self):
         self.cli("ask", "hello", "--project", "demo", "--context", "cli.md",
                  "--context", "./personal/project.md")
-        self.ask.assert_called_once_with("hello", "configured", [
+        self.assertEqual(self.provider.requests, [([
             {"role": "system", "content": "normal"},
             {"role": "user", "content": "Reference material from base.md:\n\npersonal/base"},
             {"role": "user", "content": "Reference material from project.md:\n\npersonal/project"},
             {"role": "user", "content": "Reference material from cli.md:\n\ncli"},
-        ])
+            {"role": "user", "content": "hello"},
+        ], "configured")])
 
     def test_cli_overrides(self):
         self.cli("ask", "hello", "--model", "explicit", "--profile", "other")
-        _, model, messages = self.ask.call_args.args
+        messages, model = self.provider.requests[-1]
         self.assertEqual(model, "explicit")
         self.assertEqual(messages[0]["content"], "other")
         Path("normal.md").unlink()
         self.cli("ask", "hello", "--system", "cli.md")
-        self.assertEqual(self.ask.call_args.args[2][0]["content"], "cli")
+        self.assertEqual(self.provider.requests[-1][0][0]["content"], "cli")
 
     def test_workspace_isolation_and_clear(self):
         self.config.write_text(CONFIG.replace('[defaults]', '[defaults]\nproject = "demo"'))
@@ -86,19 +86,22 @@ class ConfigTests(unittest.TestCase):
             {"role": "user", "content": "Reference material from base.md:\n\nwork/base"},
         ]
         self.assertEqual(json.loads(output.split("\n", 1)[1]), expected)
-        self.ask.assert_called_once_with("hello", "configured", expected)
+        self.assertEqual(self.provider.requests, [(
+            expected + [{"role": "user", "content": "hello"}], "configured"
+        )])
 
     def test_missing_config(self):
         self.config.unlink()
         self.cli("ask", "hello")
-        self.ask.assert_called_once_with("hello", "qwen3:8b", [])
+        self.assertEqual(self.provider.requests, [([{"role": "user", "content": "hello"}], "qwen3:8b")])
 
     def test_no_config_bypasses_invalid_toml(self):
         self.config.write_text("[broken")
         self.cli("ask", "hello", "--no-config", "--context", "~/cli.md")
-        self.ask.assert_called_once_with("hello", "qwen3:8b", [
+        self.assertEqual(self.provider.requests, [([
             {"role": "user", "content": "Reference material from cli.md:\n\ncli"},
-        ])
+            {"role": "user", "content": "hello"},
+        ], "qwen3:8b")])
 
     def assert_cli_error(self, message, *args):
         errors = io.StringIO()
@@ -106,7 +109,7 @@ class ConfigTests(unittest.TestCase):
             self.cli("ask", "hello", *args)
         self.assertEqual(exit.exception.code, 2)
         self.assertIn(message, errors.getvalue())
-        self.ask.assert_not_called()
+        self.assertFalse(self.provider.requests)
 
     def test_invalid_selections(self):
         self.assert_cli_error("Unknown profile", "--profile", "missing")

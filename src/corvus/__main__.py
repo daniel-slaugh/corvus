@@ -4,9 +4,9 @@ import sqlite3
 from contextlib import closing, nullcontext
 from pathlib import Path
 
-import httpx
-
-from . import config, ollama, storage
+from . import config, storage
+from .providers.base import Message, Provider, ProviderError
+from .providers.ollama import OllamaProvider
 
 
 def read_markdown(path: Path) -> str:
@@ -17,12 +17,12 @@ def read_markdown(path: Path) -> str:
 
 
 def render_response(
-    prompt: str, model: str, messages: list[dict[str, str]], *, interactive: bool = False
+    provider: Provider, model: str, messages: list[Message], *, interactive: bool = False
 ) -> tuple[str, bool]:
     interrupted = False
     fragments = []
     try:
-        with closing(ollama.ask(prompt, model, messages)) as stream:
+        with closing(provider.chat(messages, model)) as stream:
             for fragment in stream:
                 fragments.append(fragment)
                 print(fragment, end="", flush=True)
@@ -40,8 +40,8 @@ def render_response(
     return "".join(fragments), interrupted
 
 
-def load_context(system_path: Path | None, files: list[Path]) -> list[dict[str, str]]:
-    messages = []
+def load_context(system_path: Path | None, files: list[Path]) -> list[Message]:
+    messages: list[Message] = []
     if system_path is not None:
         messages.append({"role": "system", "content": read_markdown(system_path)})
     for path in files:
@@ -59,13 +59,13 @@ def export_markdown(session: storage.Session) -> None:
 
 
 def chat(
-    model: str, system_path: Path | None, files: list[Path],
+    provider: Provider, model: str, system_path: Path | None, files: list[Path],
     db: sqlite3.Connection | None,
     session: storage.Session | None = None,
 ) -> None:
     context = load_context(system_path, files)
     session_id = None
-    history = []
+    history: list[Message] = []
     if session is not None:
         session_id = session.id
         history = [
@@ -93,19 +93,24 @@ def chat(
 
         if db is not None:
             session_id = storage.append_message(
-                db, session_id, "user", prompt, "ollama", model,
+                db, session_id, "user", prompt, provider.name, model,
                 system_path=system_path, files=files,
             )
-        reply, interrupted = render_response(prompt, model, messages, interactive=True)
+        messages.append({"role": "user", "content": prompt})
+        reply, interrupted = render_response(provider, model, messages, interactive=True)
         if db is not None:
             storage.append_message(
-                db, session_id, "assistant", reply, "ollama", model, interrupted=interrupted,
+                db, session_id, "assistant", reply, provider.name, model, interrupted=interrupted,
             )
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": reply})
 
 
 def main() -> None:
+    run(OllamaProvider())
+
+
+def run(provider: Provider) -> None:
     parser = argparse.ArgumentParser(prog="corvus")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("models", help="List installed models")
@@ -139,7 +144,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "models":
-            for name in ollama.list_models():
+            for name in provider.list_models():
                 print(name)
             return
         if args.command is None:
@@ -159,18 +164,20 @@ def main() -> None:
                     export_markdown(session)
                 else:
                     model = args.model or session.messages[-1]["model"]
-                    chat(model, session.system_path, session.files, db, session)
+                    chat(provider, model, session.system_path, session.files, db, session)
             return
 
         model, system_path, files = config.resolve(args)
         if args.command == "ask":
-            render_response(args.prompt, model, load_context(system_path, files))
+            messages = load_context(system_path, files)
+            messages.append({"role": "user", "content": args.prompt})
+            render_response(provider, model, messages)
         else:
             with nullcontext() if args.temporary else storage.connect() as db:
-                chat(model, system_path, files, db)
+                chat(provider, model, system_path, files, db)
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
-    except (httpx.HTTPError, sqlite3.Error) as error:
+    except (ProviderError, sqlite3.Error) as error:
         parser.exit(1, f"corvus: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130)
