@@ -82,7 +82,7 @@ class SessionTests(unittest.TestCase):
             session_id = storage.append_message(db, None, "user", "hi", "ollama", "one")
             storage.append_message(db, session_id, "assistant", "hello", "ollama", "one")
 
-        self.cli("resume", str(session_id), prompts=["continue"])
+        self.cli("resume", str(session_id), "--model", "fake/one", prompts=["continue"])
         self.assertEqual(self.provider.requests, [([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "hello"},

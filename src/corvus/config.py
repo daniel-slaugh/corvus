@@ -1,5 +1,8 @@
 import tomllib
+from dataclasses import replace
 from pathlib import Path
+
+from .privacy import POLICIES, Context, Privacy, strictest
 
 
 def load_config() -> dict:
@@ -37,32 +40,89 @@ def validate(config: dict) -> None:
         for filename in files:
             check_string(filename, f"{name}.context entry")
 
-    table(config, "config.toml", {"defaults", "profiles", "workspaces"})
-    defaults = table(config.get("defaults", {}), "defaults", {"model", "profile", "workspace", "project"})
+    def check_privacy(section, name):
+        if "privacy" in section and section["privacy"] not in POLICIES:
+            raise ValueError(f"{name}.privacy must be local, confirm, or unrestricted")
+
+    table(config, "config.toml", {"defaults", "profiles", "workspaces", "providers"})
+    providers = table(config.get("providers", {}), "providers")
+    for name, options in providers.items():
+        label = f"providers.{name}"
+        allowed = {"enabled", "base_url"} if name == "ollama" else {"enabled"}
+        table(options, label, allowed)
+        if not isinstance(options.get("enabled", True), bool):
+            raise ValueError(f"{label}.enabled must be a boolean")
+        if "base_url" in options:
+            check_string(options["base_url"], f"{label}.base_url")
+
+    defaults = table(config.get("defaults", {}), "defaults",
+                     {"provider", "model", "profile", "workspace", "project"})
     for key, value in defaults.items():
         check_string(value, f"defaults.{key}")
 
     profiles = table(config.get("profiles", {}), "profiles")
     for name, profile in profiles.items():
-        table(profile, f"profiles.{name}", {"system"})
+        table(profile, f"profiles.{name}", {"system", "privacy"})
+        check_privacy(profile, f"profiles.{name}")
         check_string(profile.get("system"), f"profiles.{name}.system")
 
     workspaces = table(config.get("workspaces", {}), "workspaces")
     for name, workspace in workspaces.items():
         section = f"workspaces.{name}"
-        table(workspace, section, {"root", "context", "projects"})
+        table(workspace, section, {"root", "context", "projects", "privacy"})
+        check_privacy(workspace, section)
         check_string(workspace.get("root"), f"{section}.root")
         check_context(workspace, section)
         projects = table(workspace.get("projects", {}), f"{section}.projects")
         for project, settings in projects.items():
             label = f"{section}.projects.{project}"
-            check_context(table(settings, label, {"context"}), label)
+            check_context(table(settings, label, {"context", "privacy"}), label)
+            check_privacy(settings, label)
 
 
-def resolve(args) -> tuple[str, Path | None, list[Path]]:
-    config = {} if args.no_config else load_config()
+def file_policies(config: dict) -> dict[Path, Privacy]:
+    """Keep the strongest declaration for files shared by multiple contexts."""
+    policies: dict[Path, Privacy] = {}
+
+    def add(path: Path, policy: Privacy) -> None:
+        path = path.resolve()
+        policies[path] = strictest(policies.get(path, "unrestricted"), policy)
+
+    for profile in config.get("profiles", {}).values():
+        add(Path(profile["system"]).expanduser(), profile.get("privacy", "local"))
+    for workspace in config.get("workspaces", {}).values():
+        root = Path(workspace["root"]).expanduser()
+        policy = workspace.get("privacy", "local")
+        for name in workspace.get("context", []):
+            add(root / Path(name).expanduser(), policy)
+        for project in workspace.get("projects", {}).values():
+            for name in project.get("context", []):
+                add(root / Path(name).expanduser(), strictest(policy, project.get("privacy", policy)))
+    return policies
+
+
+def apply_policy(context: Context, config: dict) -> Context:
+    policies = [context.privacy]
+    if context.workspace is not None:
+        workspace = config.get("workspaces", {}).get(context.workspace, {})
+        policies.append(workspace.get("privacy", "local"))
+        if context.project is not None:
+            project = workspace.get("projects", {}).get(context.project)
+            policies.append(project.get("privacy", "unrestricted") if project is not None else "local")
+    if context.profile is not None:
+        profile = config.get("profiles", {}).get(context.profile, {})
+        policies.append(profile.get("privacy", "local"))
+    paths = list(context.files)
+    if context.system_path is not None:
+        paths.append(context.system_path)
+    if paths and "local" not in policies:
+        declared = file_policies(config)
+        policies.extend(declared.get(path.resolve(), "local") for path in paths)
+    return replace(context, privacy=strictest(*policies))
+
+
+def resolve(args, config: dict) -> Context:
     defaults = config.get("defaults", {})
-    model = args.model or defaults.get("model", "qwen3:8b")
     profile = args.profile if args.profile is not None else defaults.get("profile")
     workspace = args.workspace if args.workspace is not None else defaults.get("workspace")
     project = args.project
@@ -95,4 +155,11 @@ def resolve(args) -> tuple[str, Path | None, list[Path]]:
     unique = {}
     for path in files:
         unique.setdefault(path.resolve(), path)
-    return model, system.expanduser() if system else None, list(unique.values())
+    privacy: Privacy = "unrestricted" if workspace is not None or profile is not None else "confirm"
+    if args.system is not None or args.context:
+        privacy = "local"
+    context = Context(
+        system.expanduser() if system else None, tuple(unique.values()), privacy,
+        workspace, project, profile if args.system is None else None,
+    )
+    return apply_policy(context, config)

@@ -2,6 +2,9 @@ from collections.abc import Generator, Sequence
 from typing import Literal, Protocol, TypedDict
 
 
+Location = Literal["local", "remote", "unknown"]
+
+
 class Message(TypedDict):
     role: Literal["system", "user", "assistant"]
     content: str
@@ -13,7 +16,8 @@ class ProviderError(Exception):
 
 class Provider(Protocol):
     name: str
-    is_local: bool
+
+    def location(self, model: str, *, refresh: bool = True) -> Location: ...
 
     def list_models(self) -> list[str]: ...
 

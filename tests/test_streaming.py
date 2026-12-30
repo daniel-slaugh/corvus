@@ -13,6 +13,7 @@ class StreamingTests(unittest.TestCase):
     def setUp(self):
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.errors = self.enterContext(redirect_stderr(io.StringIO()))
+        self.enterContext(patch("corvus.config.load_config", return_value={}))
         self.provider = FakeProvider()
 
     def run_chat(self, *prompts):
@@ -23,7 +24,7 @@ class StreamingTests(unittest.TestCase):
     def test_model_discovery(self):
         with patch("sys.argv", ["corvus", "models"]):
             run(self.provider)
-        self.assertEqual(self.output.getvalue(), "one\ntwo\n")
+        self.assertEqual(self.output.getvalue(), "Provider\tModel\tInference\nfake\tone\tlocal\nfake\ttwo\tlocal\n")
 
     def test_ask_prints_before_reading_next_event(self):
         def fragments():
