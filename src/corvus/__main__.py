@@ -1,11 +1,13 @@
 import argparse
 import json
-from contextlib import closing
+import sqlite3
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import httpx
 
 from . import config, ollama
+from .sessions import SessionStore, open_store
 
 
 def read_markdown(path: Path) -> str:
@@ -17,7 +19,8 @@ def read_markdown(path: Path) -> str:
 
 def render_response(
     prompt: str, model: str, messages: list[dict[str, str]], *, interactive: bool = False
-) -> str:
+) -> tuple[str, str]:
+    status = "complete"
     fragments = []
     try:
         with closing(ollama.ask(prompt, model, messages)) as stream:
@@ -27,6 +30,7 @@ def render_response(
     except KeyboardInterrupt:
         if not interactive:
             raise
+        status = "interrupted"
         marker = "[Response interrupted by user]"
         if fragments:
             marker = "\n" + marker
@@ -34,13 +38,19 @@ def render_response(
         print(marker, end="")
     finally:
         print()
-    return "".join(fragments)
+    return "".join(fragments), status
 
 
 def chat(
-    model: str, system: list[dict[str, str]], context: list[dict[str, str]]
+    model: str, base: list[dict[str, str]], store: SessionStore | None,
+    session_id: int | None, system_path: Path | None, files: list[Path],
 ) -> None:
-    history: list[dict[str, str]] = []
+    history = []
+    if store and session_id is not None:
+        history = [
+            {"role": row["role"], "content": row["content"]}
+            for row in store.messages(session_id)
+        ]
     while True:
         try:
             prompt = input("> ").strip()
@@ -54,13 +64,21 @@ def chat(
             return
         if prompt == "/clear":
             history.clear()
+            session_id = None
             continue
-        messages = system + context + history
+        messages = base + history
         if prompt == "/context":
             print(json.dumps(messages, indent=2, ensure_ascii=False))
             continue
 
-        reply = render_response(prompt, model, messages, interactive=True)
+        if store:
+            session_id = store.append(
+                session_id, "user", prompt, "ollama", model,
+                system=system_path, files=tuple(files),
+            )
+        reply, status = render_response(prompt, model, messages, interactive=True)
+        if store:
+            store.append(session_id, "assistant", reply, "ollama", model, status)
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": reply})
 
@@ -73,6 +91,13 @@ def main() -> None:
     ask = commands.add_parser("ask", help="Send a prompt to a local model")
     ask.add_argument("prompt")
     chat_parser = commands.add_parser("chat", help="Start an interactive conversation")
+    chat_parser.add_argument("--temporary", action="store_true", help="Disable session storage")
+    commands.add_parser("sessions", help="List saved conversations")
+    resume = commands.add_parser("resume", help="Continue a saved conversation")
+    resume.add_argument("id", type=int)
+    resume.add_argument("--model", help="Override the last model")
+    export = commands.add_parser("export", help="Print a conversation as Markdown")
+    export.add_argument("id", type=int)
     for command in (ask, chat_parser):
         command.add_argument("--model", help="Model to use (fallback: qwen3:8b)")
         command.add_argument("--profile", help="System prompt profile")
@@ -98,23 +123,42 @@ def main() -> None:
             parser.print_help()
             return
 
-        try:
-            model, system_path, files = config.resolve(args)
-            system = []
-            context = []
+        persistent = args.command != "ask" and not getattr(args, "temporary", False)
+        with open_store() if persistent else nullcontext() as store:
+            if args.command == "sessions":
+                print("ID    Last active (UTC)    Model             Title")
+                for row in store.recent():
+                    stamp = row["updated"][:16].replace("T", " ")
+                    print(f"{row['id']:<5} {stamp}     {row['model']:<17} {row['title']}")
+                return
+            if args.command == "export":
+                print(store.markdown(args.id))
+                return
+
+            session_id = None
+            if args.command == "resume":
+                session_id = args.id
+                row = store.get(session_id)
+                model = args.model or row["model"]
+                system_path = Path(row["system_path"]) if row["system_path"] else None
+                files = [Path(name) for name in json.loads(row["context_paths"])]
+            else:
+                model, system_path, files = config.resolve(args)
+
+            base = []
             if system_path is not None:
-                system.append({"role": "system", "content": read_markdown(system_path)})
+                base.append({"role": "system", "content": read_markdown(system_path)})
             for path in files:
                 reference = f"Reference material from {path.name}:\n\n{read_markdown(path)}"
-                context.append({"role": "user", "content": reference})
-        except (OSError, ValueError, RuntimeError) as error:
-            parser.error(str(error))
+                base.append({"role": "user", "content": reference})
 
-        if args.command == "ask":
-            render_response(args.prompt, model, system + context)
-        else:
-            chat(model, system, context)
-    except httpx.HTTPError as error:
+            if args.command == "ask":
+                render_response(args.prompt, model, base)
+            else:
+                chat(model, base, store, session_id, system_path, files)
+    except (OSError, ValueError, RuntimeError, OverflowError) as error:
+        parser.error(str(error))
+    except (httpx.HTTPError, sqlite3.Error) as error:
         parser.exit(1, f"corvus: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130)
