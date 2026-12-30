@@ -15,7 +15,7 @@ class StreamingTests(unittest.TestCase):
         self.response = self.stream.return_value.__enter__.return_value
 
     def run_chat(self, *prompts):
-        with patch("sys.argv", ["corvus", "chat", "--no-config"]):
+        with patch("sys.argv", ["corvus", "chat", "--no-config", "--temporary"]):
             with patch("builtins.input", side_effect=prompts):
                 main()
 
