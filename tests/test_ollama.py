@@ -107,7 +107,7 @@ class OllamaTests(unittest.TestCase):
     @patch("corvus.providers.ollama.httpx.get")
     def test_configured_endpoint(self, get):
         settings = {"providers": {"ollama": {"base_url": "https://example.org/"}}}
-        provider, = production(settings)
+        provider = production(settings)[0]
         self.assertEqual(provider.location("demo"), "remote")
         get.assert_not_called()
         get.return_value.json.return_value = {"models": []}

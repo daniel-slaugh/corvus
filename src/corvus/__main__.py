@@ -6,11 +6,14 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 
 from . import config, routing, storage
+from .auth import credentials
 from .privacy import Context, decision
 from .providers.base import Location, Message, Provider, ProviderError
 
 
 def read_markdown(path: Path) -> str:
+    if path.resolve().is_relative_to(credentials.directory().resolve()):
+        raise ValueError("Corvus credential files cannot be loaded as context.")
     try:
         return path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
@@ -60,10 +63,18 @@ def export_markdown(session: storage.Session) -> None:
         print(message["content"])
 
 
+def transmission_info(provider: Provider) -> tuple[str, tuple]:
+    info = getattr(provider, "transmission_info", None)
+    return info() if info else ("", ())
+
+
 def show_status(
     provider: Provider, model: str, context: Context, session_id: int | None, count: int
 ) -> None:
     print(f"Provider: {provider.name}\nModel: {model}\nInference: {provider.location(model)}")
+    billing, _ = transmission_info(provider)
+    if billing:
+        print(billing)
     for label, value in (("Workspace", context.workspace), ("Project", context.project),
                          ("Profile", context.profile), ("Session", session_id)):
         if value is not None:
@@ -72,7 +83,7 @@ def show_status(
 
 
 def authorize(
-    provider: Provider, model: str, location: Location, context: Context, count: int
+    provider: Provider, model: str, location: Location, context: Context, count: int, billing: str
 ) -> bool:
     action = decision(context.privacy, location)
     if action == "allow":
@@ -80,6 +91,8 @@ def authorize(
     if action == "deny":
         print(f"Local-only context blocked for {provider.name}/{model} ({location}).", file=sys.stderr)
         return False
+    if billing:
+        print(billing, file=sys.stderr)
     system = context.system_path.name if context.system_path else None
     files = [path.name for path in context.files]
     print(f"Provider: {provider.name}  Model: {model}  Inference: {location}\n"
@@ -102,6 +115,9 @@ def chat(
     session: storage.Session | None = None,
 ) -> None:
     references = load_context(context)
+    billing, _ = transmission_info(provider)
+    if billing:
+        print(billing, file=sys.stderr)
     approval = None
     session_id = None
     history: list[Message] = []
@@ -135,10 +151,11 @@ def chat(
             continue
 
         location = provider.location(model)
-        scope = (provider.name, model, location, context)
+        billing, identity = transmission_info(provider)
+        scope = (provider.name, model, location, context, identity)
         if approval != scope:
             approval = None
-            if not authorize(provider, model, location, context, len(history)):
+            if not authorize(provider, model, location, context, len(history), billing):
                 print("Message not sent.", file=sys.stderr)
                 continue
             approval = scope
@@ -166,6 +183,10 @@ def run(*providers: Provider) -> None:
     commands = parser.add_subparsers(dest="command")
     models = commands.add_parser("models", help="List available models")
     models.add_argument("--provider", help="Only list models from this provider")
+
+    for name in ("login", "logout"):
+        commands.add_parser(name).add_argument("provider", choices=["openai"])
+    commands.add_parser("auth").add_argument("action", choices=["status"])
 
     ask = commands.add_parser("ask", help="Send a prompt to a model")
     ask.add_argument("prompt")
@@ -199,6 +220,11 @@ def run(*providers: Provider) -> None:
             parser.print_help()
             return
 
+        if args.command in ("login", "logout", "auth"):
+            from .auth.cli import manage
+            manage(args.command, {} if args.command == "logout" else config.load_config())
+            return
+
         if args.command in ("models", "resume", "ask", "chat"):
             settings = {} if getattr(args, "no_config", False) else config.load_config()
             router = routing.Router(providers or routing.production(settings), settings)
@@ -208,6 +234,9 @@ def run(*providers: Provider) -> None:
             print("Provider\tModel\tInference")
             for row in rows:
                 print(*row, sep="\t")
+            if any(location == "remote" for _, _, location in rows):
+                print("Remote model listings may include models without text chat support.",
+                      file=sys.stderr)
             for failure in failures:
                 print(failure, file=sys.stderr)
             return
@@ -234,7 +263,10 @@ def run(*providers: Provider) -> None:
         context = config.resolve(args, settings)
         if args.command == "ask":
             messages = load_context(context)
-            if not authorize(provider, model, provider.location(model), context, 0):
+            billing, _ = transmission_info(provider)
+            if billing and context.privacy == "unrestricted":
+                print(billing, file=sys.stderr)
+            if not authorize(provider, model, provider.location(model), context, 0, billing):
                 parser.exit(1, "Message not sent.\n")
             messages.append({"role": "user", "content": args.prompt})
             render_response(provider, model, messages)

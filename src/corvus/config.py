@@ -1,3 +1,4 @@
+import re
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -48,10 +49,20 @@ def validate(config: dict) -> None:
     providers = table(config.get("providers", {}), "providers")
     for name, options in providers.items():
         label = f"providers.{name}"
-        allowed = {"enabled", "base_url"} if name == "ollama" else {"enabled"}
+        allowed = {"enabled"}
+        if name == "ollama":
+            allowed.add("base_url")
+        elif name == "openai":
+            allowed.update({"api_key_env", "auth"})
         table(options, label, allowed)
         if not isinstance(options.get("enabled", True), bool):
             raise ValueError(f"{label}.enabled must be a boolean")
+        if options.get("auth", "api_key") not in ("oauth", "api_key"):
+            raise ValueError(f"{label}.auth must be oauth or api_key")
+        if "api_key_env" in options:
+            env = options["api_key_env"]
+            if not isinstance(env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env):
+                raise ValueError(f"{label}.api_key_env must be an environment variable name")
         if "base_url" in options:
             check_string(options["base_url"], f"{label}.base_url")
 

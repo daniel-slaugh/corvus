@@ -4,11 +4,16 @@ from collections.abc import Sequence
 
 from .providers.base import Provider, ProviderError
 from .providers.ollama import DEFAULT_URL, OllamaProvider
+from .providers.openai import DEFAULT_KEY_ENV, OpenAIProvider
 
 
 def production(settings: dict) -> list[Provider]:
-    options = settings.get("providers", {}).get("ollama", {})
-    return [OllamaProvider(options.get("base_url", DEFAULT_URL))]
+    options = settings.get("providers", {})
+    openai = options.get("openai", {})
+    return [
+        OllamaProvider(options.get("ollama", {}).get("base_url", DEFAULT_URL)),
+        OpenAIProvider(openai.get("api_key_env", DEFAULT_KEY_ENV), openai.get("auth", "api_key")),
+    ]
 
 
 class Router:
@@ -25,7 +30,7 @@ class Router:
         self.model = defaults.get("model", "qwen3:8b")
 
     def enabled(self, name: str) -> bool:
-        return self.options.get(name, {}).get("enabled", True)
+        return self.options.get(name, {}).get("enabled", name != "openai")
 
     def get(self, name: str) -> Provider:
         if name not in self.providers:
@@ -62,7 +67,9 @@ class Router:
         for provider in providers:
             try:
                 for model in provider.list_models():
-                    rows.append((provider.name, model, provider.location(model, refresh=False)))
+                    display = getattr(provider, "display_names", {}).get(model)
+                    label = f"{model} ({display})" if display and display != model else model
+                    rows.append((provider.name, label, provider.location(model, refresh=False)))
             except ProviderError as error:
                 failures.append(f"{provider.name}: {error}")
         if failures and not rows:
