@@ -39,7 +39,7 @@ class ConfigTests(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(Path, "home", return_value=home))
-        self.enterContext(patch.dict("os.environ", HOME=str(home)))
+        self.enterContext(patch.dict("os.environ", HOME=str(home), CORVUS_CONFIG=""))
         self.enterContext(chdir(home))
         self.provider = FakeProvider()
         self.config = home / ".config/corvus/config.toml"
@@ -89,6 +89,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self.provider.requests, [(
             expected + [{"role": "user", "content": "hello"}], "configured"
         )])
+
+    def test_custom_config_overrides_default(self):
+        Path("custom settings.toml").write_text('[defaults]\nmodel = "custom"')
+        with patch.dict("os.environ", CORVUS_CONFIG="~/custom settings.toml"):
+            self.cli("ask", "hello")
+        self.assertEqual(self.provider.requests[-1][1], "custom")
 
     def test_missing_config(self):
         self.config.unlink()

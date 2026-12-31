@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import config, routing, storage
 from .auth import credentials
+from .context_builder import BuiltContext, InputBudgetError, build_context
 from .privacy import Context, decision
 from .providers.base import Location, Message, Provider, ProviderError
 
@@ -110,9 +111,15 @@ def authorize(
         return False
 
 
+def show_usage(result: BuiltContext, input_budget: int | None) -> None:
+    print(f"Estimated input tokens: {result.estimated_tokens}  "
+          f"Budget: {input_budget if input_budget is not None else 'unlimited'}  "
+          f"Omitted history messages: {result.omitted_messages}", file=sys.stderr)
+
+
 def chat(
     provider: Provider, model: str, context: Context, db: sqlite3.Connection | None,
-    session: storage.Session | None = None,
+    session: storage.Session | None = None, *, input_budget: int | None = None,
 ) -> None:
     references = load_context(context)
     billing, _ = transmission_info(provider)
@@ -145,9 +152,20 @@ def chat(
         if prompt == "/status":
             show_status(provider, model, context, session_id, len(history))
             continue
-        messages = references + history
-        if prompt == "/context":
-            print(json.dumps(messages, indent=2, ensure_ascii=False))
+        parts = prompt.split(maxsplit=1)
+        preview = parts[0] == "/context"
+        request_prompt = prompt
+        if preview:
+            request_prompt = parts[1] if len(parts) > 1 else None
+        try:
+            result = build_context(references, history, request_prompt, input_budget)
+        except InputBudgetError as error:
+            print(error, file=sys.stderr)
+            continue
+        if preview or result.omitted_messages:
+            show_usage(result, input_budget)
+        if preview:
+            print(json.dumps(result.messages, indent=2, ensure_ascii=False))
             continue
 
         location = provider.location(model)
@@ -155,7 +173,8 @@ def chat(
         scope = (provider.name, model, location, context, identity)
         if approval != scope:
             approval = None
-            if not authorize(provider, model, location, context, len(history), billing):
+            count = len(history) - result.omitted_messages
+            if not authorize(provider, model, location, context, count, billing):
                 print("Message not sent.", file=sys.stderr)
                 continue
             approval = scope
@@ -164,14 +183,23 @@ def chat(
                 db, session_id, "user", prompt, provider.name, model,
                 context=context,
             )
-        messages.append({"role": "user", "content": prompt})
-        reply, interrupted = render_response(provider, model, messages, interactive=True)
+        reply, interrupted = render_response(provider, model, result.messages, interactive=True)
         if db is not None:
             storage.append_message(
                 db, session_id, "assistant", reply, provider.name, model, interrupted=interrupted,
             )
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": reply})
+
+
+def positive_budget(value: str) -> int:
+    try:
+        budget = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if budget <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return budget
 
 
 def main() -> None:
@@ -198,6 +226,12 @@ def run(*providers: Provider) -> None:
     for command in (resume, export):
         command.add_argument("id", type=int, help="Session ID")
     resume.add_argument("--model", help="Override the last model for new turns")
+
+    for command in (ask, chat_parser, resume):
+        command.add_argument(
+            "--input-budget", type=positive_budget, metavar="TOKENS",
+            help="Maximum estimated input tokens (positive integer, default: unlimited)",
+        )
 
     for command in (ask, chat_parser):
         command.add_argument("--model", help="Model to use (fallback: qwen3:8b)")
@@ -256,23 +290,22 @@ def run(*providers: Provider) -> None:
                     last = session.messages[-1]
                     provider, model = router.resolve(args.model, (last["provider"], last["model"]))
                     context = config.apply_policy(session.context, settings)
-                    chat(provider, model, context, db, session)
+                    chat(provider, model, context, db, session, input_budget=args.input_budget)
             return
 
         provider, model = router.resolve(args.model)
         context = config.resolve(args, settings)
         if args.command == "ask":
-            messages = load_context(context)
+            result = build_context(load_context(context), [], args.prompt, args.input_budget)
             billing, _ = transmission_info(provider)
             if billing and context.privacy == "unrestricted":
                 print(billing, file=sys.stderr)
             if not authorize(provider, model, provider.location(model), context, 0, billing):
                 parser.exit(1, "Message not sent.\n")
-            messages.append({"role": "user", "content": args.prompt})
-            render_response(provider, model, messages)
+            render_response(provider, model, result.messages)
         else:
             with nullcontext() if args.temporary else storage.connect() as db:
-                chat(provider, model, context, db)
+                chat(provider, model, context, db, input_budget=args.input_budget)
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
     except (ProviderError, sqlite3.Error) as error:

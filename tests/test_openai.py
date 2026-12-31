@@ -46,7 +46,7 @@ class OpenAITests(unittest.TestCase):
         home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.dict(os.environ, {
-            "HOME": str(home), "OPENAI_API_KEY": "test-credential",
+            "HOME": str(home), "CORVUS_CONFIG": "", "OPENAI_API_KEY": "test-credential",
             "OPENAI_CUSTOM_HEADERS": "", "OPENAI_BASE_URL": "https://invalid.example",
         }))
         self.config = home / ".config/corvus/config.toml"

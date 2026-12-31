@@ -36,7 +36,7 @@ class OAuthTests(unittest.TestCase):
         home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.dict(os.environ, {
-            "HOME": str(home), "OPENAI_API_KEY": "never-use-this-key", "OPENAI_CUSTOM_HEADERS": "",
+            "HOME": str(home), "CORVUS_CONFIG": "", "OPENAI_API_KEY": "never-use-this-key", "OPENAI_CUSTOM_HEADERS": "",
         }))
         self.config = home / ".config/corvus/config.toml"
         self.config.parent.mkdir(parents=True)

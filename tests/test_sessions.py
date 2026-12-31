@@ -17,7 +17,7 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(Path, "home", return_value=self.home))
-        self.enterContext(patch.dict("os.environ", HOME=str(self.home)))
+        self.enterContext(patch.dict("os.environ", HOME=str(self.home), CORVUS_CONFIG=""))
         self.enterContext(chdir(self.home))
         self.path = self.home / ".local/share/corvus/corvus.db"
         self.provider = FakeProvider()
@@ -41,6 +41,47 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(storage.list_sessions(db), [])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+
+    def test_invalid_input_budgets(self):
+        for args in [("ask", "hi"), ("chat",), ("resume", "1")]:
+            for value in ("0", "-1", "1.5", "x"):
+                with self.subTest(args=args, value=value), self.assertRaises(SystemExit) as error:
+                    self.cli(*args, "--input-budget", value)
+                self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.provider.requests)
+
+    def test_budget_errors_before_inference_and_storage(self):
+        with self.assertRaises(SystemExit) as error:
+            self.cli("ask", "large", "--input-budget", "5")
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.cli("ask", "fits", "--input-budget", "5"), "reply\n")
+        output = self.cli("chat", "--input-budget", "5",
+                          prompts=["large", "/context large", "fits"])
+        self.assertEqual(output, "reply\n")
+        self.assertEqual(self.errors.getvalue().count("Mandatory context"), 3)
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual([r["content"] for r in self.messages()], ["fits", "reply"])
+
+    def test_resume_budget_and_preview_preserve_full_transcript(self):
+        self.cli("chat", prompts=["one", "two"])
+        args = ("resume", "1", "--input-budget", "16")
+        before = [tuple(row) for row in self.messages()]
+        with patch.object(self.provider, "location", side_effect=AssertionError):
+            preview = json.loads(self.cli(*args, prompts=["/context next"]))
+        self.assertEqual([m["content"] for m in preview], ["two", "reply", "next"])
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual([tuple(row) for row in self.messages()], before)
+        self.assertIn("Estimated input tokens: 16", self.errors.getvalue())
+        self.errors.truncate(0)
+        self.errors.seek(0)
+        self.assertEqual(self.cli(*args, prompts=["next"]), "reply\n")
+        self.assertEqual(self.provider.requests[-1][0], preview)
+        for text in ("Estimated input tokens: 16", "Budget: 16", "Omitted history messages: 2"):
+            self.assertIn(text, self.errors.getvalue())
+        self.assertEqual([r["content"] for r in self.messages()],
+                         ["one", "reply", "two", "reply", "next", "reply"])
+        self.assertEqual(len(json.loads(self.cli("resume", "1", prompts=["/context"]))), 6)
 
     def test_first_message_rollback(self):
         with storage.connect() as db:

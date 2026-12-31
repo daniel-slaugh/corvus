@@ -1,3 +1,4 @@
+import os
 import re
 import tomllib
 from dataclasses import replace
@@ -7,7 +8,7 @@ from .privacy import POLICIES, Context, Privacy, strictest
 
 
 def load_config() -> dict:
-    path = Path.home() / ".config/corvus/config.toml"
+    path = Path(os.getenv("CORVUS_CONFIG") or "~/.config/corvus/config.toml").expanduser()
     try:
         with path.open("rb") as file:
             config = tomllib.load(file)

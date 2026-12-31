@@ -17,7 +17,7 @@ class RoutingTests(unittest.TestCase):
         home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(chdir(home))
         self.enterContext(patch.object(Path, "home", return_value=home))
-        self.enterContext(patch.dict("os.environ", HOME=str(home)))
+        self.enterContext(patch.dict("os.environ", HOME=str(home), CORVUS_CONFIG=""))
         self.config = home / ".config/corvus/config.toml"
         self.config.parent.mkdir(parents=True)
         self.local = FakeProvider("ollama")
@@ -127,6 +127,17 @@ privacy = "{privacy}"
         with storage.connect() as db:
             self.assertEqual(len(storage.list_sessions(db)), 1)
             self.assertEqual(len(storage.load_session(db, 1).messages), 4)
+
+    def test_budgeted_authorization_counts_only_transmitted_history(self):
+        self.cli("chat", prompts=["one", "two"])
+        args = ("resume", "1", "--model", "other/a", "--input-budget", "16")
+        self.cli(*args, prompts=["/context next"])
+        self.assertNotIn("[y/N]", self.errors.getvalue())
+        self.cli(*args, prompts=["next", "yes"])
+        self.assertIn("History messages: 2", self.errors.getvalue())
+        self.assertNotIn("History messages: 4", self.errors.getvalue())
+        self.assertEqual([m["content"] for m in self.remote.requests[0][0]],
+                         ["two", "reply", "next"])
 
     def test_rejection_and_noninteractive(self):
         for answer in ("", "no", "maybe", EOFError, KeyboardInterrupt):
